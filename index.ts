@@ -489,9 +489,13 @@ export default function modesExtension(pi: ExtensionAPI): void {
     return { block: true, reason: `[Manual mode] User declined: ${toolName}` };
   });
 
-  // ── Context injection per mode ────────────────────────────────────────
+  // ── Mode instructions → system prompt section ─────────────────────────
+  // A prompt section is diffed by pi against what the model already has, so
+  // only the changed part is patched in. (An injected custom message is
+  // instead hidden from the model by a `context` filter and piles up in the
+  // transcript once per turn.)
 
-  pi.on("before_agent_start", async () => {
+  pi.on("before_agent_start", async (event) => {
     // Plan mode: if user sends message while plan is pending, auto-switch to edit
     if (state.mode === "plan" && state.planSteps.length > 0 && !state.executing) {
       state.mode = "edit";
@@ -508,25 +512,7 @@ export default function modesExtension(pi: ExtensionAPI): void {
       case "manual": context = getManualContext(); break;
       case "ask":    return; // no injection needed
     }
-    return {
-      message: {
-        customType: "modes-context",
-        content: context,
-        display: false,
-      },
-    };
-  });
-
-  // ── Clean context when not in modes ───────────────────────────────────
-
-  pi.on("context", async (event) => {
-    return {
-      messages: event.messages.filter((msg) => {
-        const ctm = msg as { customType?: string };
-        if (ctm.customType === "modes-context") return false;
-        return true;
-      }),
-    };
+    event.systemPromptOptions.sections["agent-mode"] = context;
   });
 
   // ── Auto mode: detect plan → prompt execution ─────────────────────────
