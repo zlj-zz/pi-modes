@@ -1,6 +1,6 @@
 // Agent-file protection checks for danger.ts — run: npm test
 import { strict as assert } from "node:assert";
-import { DEFAULT_CONFIG, agentFileThreat, isBashSafe, killDecision, matchBash, matchPath, rmInsideCwd, rmRootTarget, stripHeredocs } from "../danger.ts";
+import { DEFAULT_CONFIG, agentFileThreat, isBashSafe, killDecision, matchBash, matchPath, rmHitsProtected, rmInsideCwd, rmRootTarget, stripHeredocs } from "../danger.ts";
 
 // ── recursive rm of the root, whatever the flag spelling ──
 assert.equal(rmRootTarget("rm -rf /"), "/");
@@ -13,20 +13,49 @@ assert.equal(rmRootTarget("rm -rf /tmp/build"), null); // depth 2: a normal dele
 assert.equal(rmRootTarget("rm -rf dist"), null);
 assert.equal(rmRootTarget("rm /"), null); // not recursive
 assert.equal(rmRootTarget("ls /tmp"), null);
+assert.equal(rmRootTarget("rm -rf //"), "//"); // `//` is root
+assert.equal(rmRootTarget("rm -rf ~"), "~");
+assert.equal(rmRootTarget("rm -rf $HOME"), "$HOME");
+assert.equal(rmRootTarget("bash -c 'rm -rf /'"), null); // wrapper hides the tool
+// …so a text rule must stay: it catches the wrapper and the dialog is never shown
+assert.equal(matchBash("bash -c 'rm -rf /'", DEFAULT_CONFIG.bashRules)?.level, "block");
+assert.equal(matchBash('sh -c "rm -rf /"', DEFAULT_CONFIG.bashRules)?.level, "block");
+assert.equal(matchBash("rm -fr /", DEFAULT_CONFIG.bashRules)?.level, "block");
+assert.equal(matchBash("rm -rf ~", DEFAULT_CONFIG.bashRules)?.level, "block");
+assert.equal(matchBash("rm -rf /tmp/build", DEFAULT_CONFIG.bashRules)?.level, "confirm");
 
-// ── protected paths: name or path, never a substring ──
+// ── protected paths: name or path family, never a substring ──
 const paths = DEFAULT_CONFIG.protectedPaths;
-const blocked = (p: string) => matchPath(p, paths)?.level === "block";
-assert.equal(blocked(".env"), true);
-assert.equal(blocked("docs/.env.local"), true); // dotted family still covered
-// `credentials-helper.ts` and the public key used to be blocked by substring
-assert.equal(blocked("src/credentials-helper.ts"), false);
-assert.equal(blocked("keys/id_rsa.pub"), false);
-assert.equal(blocked("keys/id_rsa"), true);
-assert.equal(blocked("docs/.env.example"), false);
-assert.equal(matchPath("src/node_modules/x.js", paths)?.level, "confirm");
-assert.equal(matchPath("node_modules", paths)?.level, "confirm");
-assert.equal(matchPath("config/master.key", paths)?.level, "block");
+const lvl = (p: string) => matchPath(p, paths)?.level ?? "ok";
+assert.equal(lvl(".env"), "block");
+assert.equal(lvl("docs/.env.local"), "block");
+assert.equal(lvl("prod.env"), "block"); // used to be allowed after the name-only rewrite
+assert.equal(lvl("docker/app.env"), "block");
+assert.equal(lvl(".envrc"), "block"); // direnv, usually secrets
+assert.equal(lvl("config/credentials.json"), "block");
+assert.equal(lvl(".ENV"), "block"); // macOS/Windows filesystems are case-insensitive
+assert.equal(lvl(".Env.Local"), "block");
+assert.equal(lvl("docs/.env.example"), "ok"); // templates
+assert.equal(lvl("keys/id_rsa.pub"), "ok"); // public half
+assert.equal(lvl("keys/id_rsa"), "block");
+assert.equal(lvl("src/credentials-helper.ts"), "ok"); // source file, not a secret
+assert.equal(lvl("config/master.key"), "block");
+assert.equal(lvl("src/node_modules/x.js"), "confirm");
+assert.equal(lvl("node_modules"), "confirm");
+
+// directory rules keep working for multi-segment paths in a user config
+const dirs = [{ path: "/etc/", level: "block" as const, description: "etc" },
+              { path: "src/generated/", level: "block" as const, description: "generated" },
+              { path: ".ssh/", level: "block" as const, description: "ssh" }];
+assert.equal(matchPath("/etc/hosts", dirs)?.level, "block");
+assert.equal(matchPath("src/generated/api.ts", dirs)?.level, "block");
+assert.equal(matchPath("/Users/x/.ssh/config", dirs)?.level, "block");
+
+// the cwd delete shortcut must never cover a protected or agent-written file
+assert.equal(rmHitsProtected("rm .env", "/repo", paths), true);
+assert.equal(rmHitsProtected("rm -rf .git", "/repo", paths), true);
+assert.equal(rmHitsProtected("rm id_rsa", "/repo", paths), true);
+assert.equal(rmHitsProtected("rm -rf src", "/repo", paths), false);
 
 // ── rules that survived the RM-rule refactor ──
 const rule = (c: string) => matchBash(c, DEFAULT_CONFIG.bashRules)?.level;
@@ -97,6 +126,19 @@ assert.equal(isBashSafe("uniq a.txt out.txt"), false); // second arg is an outpu
 assert.equal(isBashSafe("uniq a.txt"), true);
 assert.equal(isBashSafe("sed -n '1w out.txt' a.txt"), false);
 assert.equal(isBashSafe("jq . package.json"), true);
+
+// verbs or flags that run/write another program
+assert.equal(isBashSafe("awk 'BEGIN{system(\"rm -rf src\")}'"), false);
+assert.equal(isBashSafe("fd . -x rm -rf src"), false);
+assert.equal(isBashSafe("fd --exec-batch touch {}"), false);
+assert.equal(isBashSafe("rg --pre=/tmp/evil pattern ."), false);
+assert.equal(isBashSafe("npm audit fix"), false);
+assert.equal(isBashSafe("npm audit"), true);
+assert.equal(isBashSafe("git remote add origin url"), false);
+assert.equal(isBashSafe("git remote -v"), true);
+assert.equal(isBashSafe("tree -o out.txt"), false);
+assert.equal(isBashSafe("sort -ro out.txt a.txt"), false); // bundled -o
+assert.equal(isBashSafe("uniq -c log.txt"), true); // flag is not the output path
 assert.equal(isBashSafe("grep -rn foo src"), true);
 assert.equal(isBashSafe("sed -n 1,20p a.ts"), false); // dropped: a script can write (`w`)
 assert.equal(isBashSafe("git branch"), true);
@@ -113,6 +155,7 @@ assert.equal(isBashSafe("echo hi > a.txt"), false); // redirect
 assert.equal(isBashSafe("cat a | head"), false); // pipe
 assert.equal(isBashSafe("git status && rm -rf x"), false); // composition
 assert.equal(isBashSafe("cat $(rm -rf x)"), false); // substitution
+assert.equal(isBashSafe("cat package.json\nrm -rf src"), false); // second line counts too
 assert.equal(isBashSafe("rm -rf /"), false);
 assert.equal(isBashSafe("ls"), true);
 

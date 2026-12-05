@@ -36,11 +36,11 @@ Five agent modes inspired by Claude Code.
 
 ### Plan mode
 1. All write/edit tools disabled
-2. Bash restricted to read-only commands; `questionnaire` tool added for clarifying questions (if installed)
+2. Bash restricted to read-only commands (enforced in every run, including `-p`/subagent); `questionnaire` tool added for clarifying questions (if installed)
 3. Agent analyzes and creates a plan, then prompts:
    - **Execute the plan** → switches to Edit mode and starts execution
    - **Refine the plan** → opens editor to adjust steps, agent re-plans
-   - **Stay in plan mode** → plan stays pending
+   - **Stay in plan mode** → plan is dropped (it stays in the transcript), so the next plan is detected cleanly
 
 ### Edit mode
 1. Full tools available

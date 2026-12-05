@@ -559,8 +559,16 @@ export default function modesExtension(pi: ExtensionAPI): void {
                   { deliverAs: "followUp" },
                 );
               }
+            } else {
+              // "Stay in plan mode": drop the pending state. The plan text is
+              // still in the transcript, and keeping planSteps non-empty would
+              // block detection of the next plan for the rest of the session
+              // (and survive /resume).
+              state.planSteps = [];
+              state.executing = false;
+              updateUI(ctx);
+              persist();
             }
-            // "Stay in plan mode" → nothing; plan stays pending
           }
         }
       }

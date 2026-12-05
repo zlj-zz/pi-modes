@@ -57,6 +57,10 @@ export const DEFAULT_CONFIG: GuardConfig = {
     { pattern: "mkfs\\.",                          level: "block", description: "Format filesystem" },
     { pattern: "dd\\s+if=.*of=/dev/",             level: "block", description: "Write to raw disk device" },
     { pattern: ":(){ :|:& };:",                    level: "block", description: "Fork bomb" },
+    // Text-level companion to rmRootTarget(): catches the same delete inside a
+    // wrapper (`sh -c 'rm -rf /'`), where the structural check only sees `sh`.
+    { pattern: "rm\\s+(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\\s+(/|/\\*|/[^\\s/'\"]+)(\\s|$|['\"])", level: "block", description: "Recursive delete from root" },
+    { pattern: "rm\\s+(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\\s+(~|\\$HOME)(/)?(\\s|$|['\"])", level: "block", description: "Recursive delete of home" },
 
     // ── Confirm (ask user) ───────────────────────────────────────────
     { pattern: "\\brm\\s+(-rf?|--recursive)",      level: "confirm", description: "Recursive delete" },
@@ -88,6 +92,7 @@ export const DEFAULT_CONFIG: GuardConfig = {
 
   protectedPaths: [
     { path: ".env",             level: "block", description: "Environment variables (may contain secrets)" },
+    { path: ".envrc",           level: "block", description: "direnv environment (usually secrets)" },
     { path: "node_modules/",    level: "confirm", description: "Node dependencies (use npm/yarn instead)" },
     { path: "package-lock.json",level: "confirm", description: "Package lock file" },
     { path: "yarn.lock",        level: "confirm", description: "Yarn lock file" },
@@ -96,6 +101,8 @@ export const DEFAULT_CONFIG: GuardConfig = {
     { path: "credentials",      level: "block", description: "May contain credentials" },
     { path: "id_rsa",           level: "block", description: "SSH private key" },
     { path: "id_ed25519",       level: "block", description: "SSH private key" },
+    { path: "id_ecdsa",         level: "block", description: "SSH private key" },
+    { path: "id_dsa",           level: "block", description: "SSH private key" },
     { path: ".secrets",         level: "block", description: "Secrets file" },
     { path: "secrets.yml",      level: "block", description: "Secrets file" },
     { path: "config/master.key",level: "block", description: "Rails master key" },
@@ -307,6 +314,19 @@ export function rmInsideCwd(command: string, cwd: string): boolean {
   });
 }
 
+/** Would this `rm` delete a protected path? Guards the cwd shortcut. Exported for tests. */
+export function rmHitsProtected(
+  command: string,
+  cwd: string,
+  rules: { path: string; level: DangerLevel; description: string }[],
+): boolean {
+  const cmd = toolAndRest(stripHeredocs(command));
+  if (cmd.tool !== "rm") return false;
+  return cmd.rest
+    .filter((t) => !t.startsWith("-"))
+    .some((t) => matchPath(isAbsolute(t) ? t : resolve(cwd, t), rules) !== null);
+}
+
 // ─── Kill protection ────────────────────────────────────────────────────────
 // The rm layer protects the agent's own files; kill inverts it — signalling a
 // process the agent spawned this session is routine cleanup (restart your own
@@ -425,25 +445,29 @@ const SAFE_CMDS = [
   // no `env`: `env rm -rf src` runs an arbitrary command
   /^(which|whereis|type|printenv|uname|whoami|id|date)\b/,
   /^(uptime|ps|top|htop|free|cal)\b/,
-  /^(jq|awk|bat|eza)\b/,
+  // no `awk`: `system()` runs anything, no shell metacharacter needed
+  /^(jq|bat|eza)\b/,
   // no `sed`: a script can write (`sed -n '1w out.txt'`)
   // no `curl`: `curl -o file` and `curl -T file` both write
   /^find\b/,
-  /^git\s+(status|log|diff|show|remote|ls-files|rev-parse|blame)\b/,
+  /^git\s+(status|log|diff|show|ls-files|rev-parse|blame)\b/,
+  /^git\s+remote(\s+-v|\s+show(\s+\S+)?)?\s*$/, // add/set-url/prune write .git/config
   /^git\s+branch(\s+(-a|-r|-v|--list|--all|--remotes|--verbose))*\s*$/, // listing only: -d/-D/-m mutate
   /^git\s+config\s+--get\b/,
-  /^npm\s+(list|ls|view|info|outdated|audit)\b/,
+  /^npm\s+(list|ls|view|info|outdated|audit)(\s+--?\S+)*\s*$/, // `audit fix` writes
   /^yarn\s+(list|info|why|audit)\b/,
   /^(node|python3?)\s+--version\b/,
   /^wget\s+-O\s*-/,
 ];
 
-const SHELL_TRICK = /[;&|<>`]|\$\(/;
+const SHELL_TRICK = /[;&|<>`\n\r]|\$\(/;
 // find's write flags — the old deny-list in index.ts never covered these
 const FIND_WRITE = /\s-(delete|exec|execdir|ok|fprint0?|fls)\b/;
 // allowlisted verbs that can still write with a flag or a second path arg
-const SORT_WRITE = /^sort\b.*(\s-o\b|\s--output\b)/;
-const UNIQ_WRITE = /^uniq(\s+-[a-zA-Z]+)*\s+\S+\s+\S+/; // uniq IN OUT writes OUT
+const OUT_FLAG = /^(sort|tree|diff)\b.*(\s-[a-zA-Z]*o\b|\s--output\b)/; // `-ro` included
+const UNIQ_WRITE = /^uniq(\s+-[a-zA-Z]+)*\s+(?!-)\S+\s+(?!-)\S+/; // uniq IN OUT writes OUT
+// verbs that run another program per file
+const EXEC_FLAG = /\s(-x|-X|--exec|--exec-batch|--pre|--pre-glob|--hostname-bin)\b/;
 
 /** Would this command be safe to run in read-only (plan) mode? Exported for tests. */
 export function isBashSafe(cmd: string): boolean {
@@ -453,8 +477,9 @@ export function isBashSafe(cmd: string): boolean {
   return (
     !SHELL_TRICK.test(plain) &&
     !FIND_WRITE.test(plain) &&
-    !SORT_WRITE.test(plain) &&
+    !OUT_FLAG.test(plain) &&
     !UNIQ_WRITE.test(plain) &&
+    !EXEC_FLAG.test(plain) &&
     SAFE_CMDS.some((r) => r.test(plain))
   );
 }
@@ -470,7 +495,13 @@ export function rmRootTarget(command: string): string | null {
   const recursive = cmd.rest.some((t) => t === "--recursive" || /^-[a-zA-Z]*[rR]/.test(t));
   if (!recursive) return null;
   const targets = cmd.rest.filter((t) => !t.startsWith("-"));
-  return targets.find((t) => t === "/" || t === "/*" || /^\/[^/\s]+$/.test(t)) ?? null;
+  for (const t of targets) {
+    // `~` / `$HOME` are the same delete; `//` and trailing slashes are root
+    if (["~", "~/", "$HOME", "$HOME/", "${HOME}", "${HOME}/"].includes(t)) return t;
+    const n = t.replace(/\/+$/, "") || "/";
+    if (n === "/" || n === "/*" || /^\/[^/\s]+$/.test(n)) return t;
+  }
+  return null;
 }
 
 // ─── Matching ───────────────────────────────────────────────────────────────
@@ -484,27 +515,44 @@ export function matchBash(cmd: string, rules: PatternRule[]): PatternRule | null
   return null;
 }
 
-/** `.env.example`, `.env.sample`, … are templates, not secrets. */
-const ENV_TEMPLATE = /\.(example|sample|template|dist)$/;
+/** `.env.example`, `.env.sample`, … are templates or public halves, not secrets. */
+const NOT_SECRET = /\.(example|sample|template|dist|pub)$/;
 
+/**
+ * Does writing `filepath` hit a protected rule? Names are matched as a family
+ * (`prod.env`, `credentials.json`, `.envrc`), never as a substring: substring
+ * matching blocked `credentials-helper.ts` and `id_rsa.pub`. Case-insensitive
+ * because macOS and Windows filesystems are: `.ENV` *is* `.env` there.
+ */
 export function matchPath(filepath: string, rules: { path: string; level: DangerLevel; description: string }[]): { level: DangerLevel; description: string } | null {
-  const norm = filepath.replace(/\\/g, "/");
+  const norm = filepath.replace(/\\/g, "/").toLowerCase();
   const base = norm.split("/").pop() ?? norm;
+  const template = NOT_SECRET.test(base);
+
   for (const rule of rules) {
-    if (rule.path.endsWith("/")) {
-      // directory rule: a full path segment, not a substring
-      if (norm.split("/").includes(rule.path.slice(0, -1))) return rule;
+    const rp = rule.path.toLowerCase();
+
+    // directory rule: any full path segment, or a path prefix (`/etc/`, `~/.ssh/`)
+    if (rp.endsWith("/")) {
+      const dir = rp.slice(0, -1);
+      if (norm === dir || norm.includes(`/${dir}/`) || norm.startsWith(`${dir}/`) || norm.endsWith(`/${dir}`)) return rule;
       continue;
     }
-    if (rule.path.includes("/")) {
-      // path rule: the file is that path, or lives under it
-      if (norm === rule.path || norm.endsWith(`/${rule.path}`)) return rule;
+    // path rule (`config/master.key`): that path or anything under it
+    if (rp.includes("/")) {
+      if (norm === rp || norm.endsWith(`/${rp}`)) return rule;
       continue;
     }
-    // file rule: the exact name, or a dotfile family (`.env` → `.env.local`).
-    // Substring matching blocked `credentials-helper.ts` and `id_rsa.pub`.
-    if (base === rule.path) return rule;
-    if (rule.path.startsWith(".") && base.startsWith(`${rule.path}.`) && !ENV_TEMPLATE.test(base)) return rule;
+    if (template) continue;
+
+    if (base === rp) return rule;
+    if (rp.startsWith(".")) {
+      // dotfile family: `.env` → `.env.local`, `.env-prod`, `.envrc`, `prod.env`
+      if (base.startsWith(rp) || base.endsWith(rp)) return rule;
+    } else if (base.startsWith(`${rp}.`) || base.startsWith(`${rp}_`) || base.endsWith(`.${rp}`)) {
+      // `credentials.json`, `credentials_store`, `prod.env`
+      return rule;
+    }
   }
   return null;
 }
@@ -562,11 +610,6 @@ export function initDangerGuard(pi: ExtensionAPI, getMode: () => AgentMode): voi
     const staticRule = matchBash(stripHeredocs(command), cfg.bashRules);
     const hardBlocked = staticRule !== null && staticRule.level === "block";
     if (!hardBlocked) {
-      // Deleting inside the working directory is the everyday case — allow it.
-      if (rmInsideCwd(command, ctx.cwd)) {
-        ctx.ui.notify("⚡ Delete inside cwd — allowed", "info");
-        return;
-      }
       // kill family: signalling a process the agent itself spawned is routine
       // cleanup — allow silently. Unowned PIDs, pkill/killall, process groups
       // and shell-expanded targets (kill $PID) get the prompt treatment too.
@@ -598,6 +641,14 @@ export function initDangerGuard(pi: ExtensionAPI, getMode: () => AgentMode): voi
           return;
         }
         return { block: true, reason: `[danger-guard] Declined: ${threat}` };
+      }
+
+      // Deleting inside the working directory is the everyday case — allow it,
+      // but never for a protected path (checked after the agent-file threat, so
+      // a file the agent itself wrote still prompts).
+      if (rmInsideCwd(command, ctx.cwd) && !rmHitsProtected(command, ctx.cwd, cfg.protectedPaths)) {
+        if (ctx.hasUI) ctx.ui.notify("⚡ Delete inside cwd — allowed", "info");
+        return;
       }
     }
 
