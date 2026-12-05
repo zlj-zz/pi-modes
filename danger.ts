@@ -707,7 +707,7 @@ export function initDangerGuard(pi: ExtensionAPI, getMode: () => AgentMode): voi
     const theme = ctx.ui.theme;
     ctx.ui.setStatus(
       "danger-guard",
-      theme.fg("dim", `🛡 Guard: ${cfg.bashRules.length} bash rules, ${cfg.protectedPaths.length} paths`),
+      theme.fg("dim", `🛡 Guard: ${cfg.bashRules.length}/${cfg.protectedPaths.length}`),
     );
   });
 }

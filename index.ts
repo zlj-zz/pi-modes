@@ -177,19 +177,28 @@ function modeLabel(mode: AgentMode): string {
   }
 }
 
+// Cheap signature of everything the footer/widget renders. setStatus/setWidget
+// force a re-layout of pi's bottom region, so skip the call when nothing changed.
+let lastUiSig = "";
+
 function updateUI(ctx: ExtensionContext): void {
   const theme = ctx.ui.theme;
   const m = state.mode;
   const hasPlan = state.planSteps.length > 0 && state.executing;
+  const done = state.planSteps.filter((s) => s.completed).length;
+  const sig = `${m}|${state.executing}|${state.planSteps.length}|${done}|${state.failureCount}`;
+  if (sig === lastUiSig) return;
+  lastUiSig = sig;
+
   const status = theme.fg(modeThemeColor(m), `${modeIcon(m)} ${modeLabel(m)}`);
 
-  // Footer status
+  // Footer status (the /mode shortcut hint lives in the command output — the
+  // footer row is shared with other extensions and was truncating it)
   if (hasPlan) {
-    const done = state.planSteps.filter((s) => s.completed).length;
     const total = state.planSteps.length;
     ctx.ui.setStatus("modes", `${status} ${theme.fg("dim", `[${done}/${total}]`)}`);
   } else {
-    ctx.ui.setStatus("modes", `${status}  ${theme.fg("dim", "(Ctrl+Alt+M→ to cycle)")}`);
+    ctx.ui.setStatus("modes", status);
   }
 
   // Widget: plan steps
@@ -367,6 +376,7 @@ export default function modesExtension(pi: ExtensionAPI): void {
   // ── Mode labels — show all 4 in footer ───────────────────────────────
 
   pi.on("session_start", async (_event, ctx) => {
+    lastUiSig = ""; // pi cleared the footer: force the first render
     updateUI(ctx);
   });
 
