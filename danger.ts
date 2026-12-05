@@ -425,7 +425,7 @@ export function stripHeredocs(cmd: string): string {
 // segments if that ever bites. `git diff --output=f` is still a write route.
 
 const SAFE_CMDS = [
-  /^(cat|head|tail|less|more)\b/,
+  /^(cat|head|tail|less|more|read)\b/, // `read` is rtk's file reader (`rtk read a.txt`)
   /^(grep|rg|fd|ls|pwd|echo|printf)\b/,
   /^(wc|sort|uniq|diff|file|stat|du|df|tree)\b/,
   /^(which|whereis|type|env|printenv|uname|whoami|id|date)\b/,
@@ -449,7 +449,9 @@ const FIND_WRITE = /\s-(delete|exec|execdir|ok|fprint0?|fls)\b/;
 
 /** Would this command be safe to run in read-only (plan) mode? Exported for tests. */
 export function isBashSafe(cmd: string): boolean {
-  const plain = stripHeredocs(cmd);
+  // rtk.ts (global extension, loads before this package) rewrites a bash call
+  // to `rtk <verb> ...` in place, so plan mode sees the wrapped form.
+  const plain = stripHeredocs(cmd).replace(/^rtk\s+/, "");
   return !SHELL_TRICK.test(plain) && !FIND_WRITE.test(plain) && SAFE_CMDS.some((r) => r.test(plain));
 }
 

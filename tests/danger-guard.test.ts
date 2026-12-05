@@ -75,6 +75,14 @@ assert.equal(isBashSafe("cat $(rm -rf x)"), false); // substitution
 assert.equal(isBashSafe("rm -rf /"), false);
 assert.equal(isBashSafe("ls"), true);
 
+// rtk.ts rewrites read-only commands to `rtk <verb> ...` before plan mode sees
+// them — the wrapper is transparent.
+assert.equal(isBashSafe("rtk rg -n foo src"), true);
+assert.equal(isBashSafe("rtk read a.txt"), true);
+assert.equal(isBashSafe("rtk git status"), true);
+assert.equal(isBashSafe("rtk sed -i s/a/b/ a.ts"), false); // inner verb still checked
+assert.equal(isBashSafe("rtk rm -rf x"), false);
+
 // ── kill: agent's own processes are cleanup → allow; anything else → prompt ──
 const own = new Set([1000, 2000]);
 const isOwn = (p: number) => own.has(p);
