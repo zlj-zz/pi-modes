@@ -18,7 +18,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Key } from "@earendil-works/pi-tui";
-import { initDangerGuard, isBashSafe } from "./danger.ts";
+import { clearSessionAllowlist, initDangerGuard, isBashSafe } from "./danger.ts";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -377,16 +377,20 @@ export default function modesExtension(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (_event, ctx) => {
     lastUiSig = ""; // pi cleared the footer: force the first render
+    // A grant made in a previous session must not survive into this one.
+    manualAllowed.clear();
+    clearSessionAllowlist();
     updateUI(ctx);
   });
 
   // ── Bash restriction in plan mode ─────────────────────────────────────
 
-  pi.on("tool_call", async (event, ctx) => {
+  pi.on("tool_call", async (event) => {
     if (state.mode !== "plan") return;
-    // Non-interactive (subagent, json mode): skip restrictions
-    if (!ctx.hasUI) return;
 
+    // No UI guard: plan mode never prompts, it only returns a block, so the
+    // same policy has to hold in -p / json / subagent runs. (Manual mode keeps
+    // its ctx.hasUI skip — there the dialog is the whole mechanism.)
     if (event.toolName === "edit" || event.toolName === "write") {
       return {
         block: true,
@@ -427,20 +431,25 @@ export default function modesExtension(pi: ExtensionAPI): void {
     const toolName = event.toolName;
     const args = event.input;
 
-    // Build a short summary for confirm + allowlist key
+    // Display summary is truncated; the allowlist key is the full call, so an
+    // "always" grant cannot cover a command the user never saw.
     let summary: string;
+    let key: string;
     if (toolName === "bash") {
       const cmd = (args as { command?: string }).command ?? "?";
       summary = `bash: ${cmd.slice(0, 80)}`;
+      key = `bash: ${cmd}`;
     } else if (toolName === "write" || toolName === "edit" || toolName === "read") {
       const path = (args as { path?: string }).path ?? "?";
       summary = `${toolName}: ${path}`;
+      key = summary;
     } else {
       summary = `${toolName}: ${JSON.stringify(args).slice(0, 80)}`;
+      key = `${toolName}: ${JSON.stringify(args)}`;
     }
 
     // Check session allowlist
-    if (manualAllowed.has(summary)) return;
+    if (manualAllowed.has(key)) return;
 
     const choice = await ctx.ui.select(
       `👆 Manual mode — Allow ${toolName}?\n\n  ${summary}\n`,
@@ -449,7 +458,7 @@ export default function modesExtension(pi: ExtensionAPI): void {
 
     if (choice === "Yes (allow once)") return;
     if (choice === "Always in this session") {
-      manualAllowed.add(summary);
+      manualAllowed.add(key);
       return;
     }
     return { block: true, reason: `[Manual mode] User declined: ${toolName}` };
@@ -462,14 +471,6 @@ export default function modesExtension(pi: ExtensionAPI): void {
   // transcript once per turn.)
 
   pi.on("before_agent_start", async (event) => {
-    // Plan mode: if user sends message while plan is pending, auto-switch to edit
-    if (state.mode === "plan" && state.planSteps.length > 0 && !state.executing) {
-      state.mode = "edit";
-      state.executing = true;
-      state.failureCount = 0;
-      restoreTools();
-    }
-
     let context: string;
     switch (state.mode) {
       case "auto":   context = getAutoContext(); break;
@@ -547,7 +548,8 @@ export default function modesExtension(pi: ExtensionAPI): void {
               const currentPlan = state.planSteps.map((s) => `${s.step}. ${s.text}`).join("\n");
               const refinement = await ctx.ui.editor("Refine the plan:", currentPlan);
               if (refinement?.trim()) {
-                // Clear pending plan so the auto-switch (plan→edit) doesn't hijack the refinement turn
+                // Clear pending plan so the refinement turn is not mistaken
+                // for an execute hand-off.
                 state.planSteps = [];
                 state.executing = false;
                 updateUI(ctx);
