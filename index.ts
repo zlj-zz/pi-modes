@@ -31,6 +31,9 @@ interface ModeState {
   planSteps: PlanStep[];
   executing: boolean;
   failureCount: number;
+  // Set when a plan is ready to execute; the settle boundary turns it into one
+  // continuation (see agent_before_settle). Transient — not persisted.
+  pendingExecute?: boolean;
   // Saved tool state for restore
   toolsBeforeRestricted?: string[];
 }
@@ -516,7 +519,9 @@ export default function modesExtension(pi: ExtensionAPI): void {
 
     const msgs = event.messages as AgentMessage[];
 
-    if (state.mode === "auto" || state.mode === "plan") {
+    // Only look for a *new* plan: an execution turn that restates the plan
+    // must not reset progress and start over.
+    if ((state.mode === "auto" || state.mode === "plan") && !state.executing && state.planSteps.length === 0) {
       // Look for plan in last assistant response
       const lastAsst = [...msgs].reverse().find(
         (m) => "role" in m && (m as { role: string }).role === "assistant" && Array.isArray((m as { content: unknown }).content)
@@ -539,19 +544,13 @@ export default function modesExtension(pi: ExtensionAPI): void {
           if (state.mode === "auto") {
             // Auto-execute immediately, no confirmation
             state.executing = true;
+            state.pendingExecute = true;
             updateUI(ctx);
             persist();
 
-            const remaining = state.planSteps.filter((s) => !s.completed);
-            const list = remaining.map((s) => `${s.step}. ${s.text}`).join("\n");
-            const first = remaining[0];
             pi.sendMessage(
               { customType: "modes-plan-summary", content: `**Plan (${steps.length} steps)** — auto-executing...`, display: true },
               { triggerTurn: false },
-            );
-            pi.sendUserMessage(
-              `Execute the plan steps. Mark each with [DONE:n].\n\n${list}\n\nStart with step ${first?.step}: ${first?.text}`,
-              { deliverAs: "followUp" },
             );
           } else {
             // Plan mode: show plan, then offer execute / refine / stay
@@ -570,18 +569,11 @@ export default function modesExtension(pi: ExtensionAPI): void {
             if (choice === "Execute the plan") {
               state.mode = "edit";
               state.executing = true;
+              state.pendingExecute = true;
               state.failureCount = 0;
               restoreTools();
               updateUI(ctx);
               persist();
-
-              const remaining = state.planSteps.filter((s) => !s.completed);
-              const list = remaining.map((s) => `${s.step}. ${s.text}`).join("\n");
-              const first = remaining[0];
-              pi.sendUserMessage(
-                `Execute the plan steps. Mark each with [DONE:n].\n\n${list}\n\nStart with step ${first?.step}: ${first?.text}`,
-                { deliverAs: "followUp" },
-              );
             } else if (choice === "Refine the plan") {
               const currentPlan = state.planSteps.map((s) => `${s.step}. ${s.text}`).join("\n");
               const refinement = await ctx.ui.editor("Refine the plan:", currentPlan);
@@ -618,6 +610,30 @@ export default function modesExtension(pi: ExtensionAPI): void {
         persist();
       }
     }
+  });
+
+  // ── Hand the plan to the model as exactly one continuation ────────────
+  // `agent_end` is not a final boundary: pi may still auto-retry, compact and
+  // retry, or drain queued follow-ups after it fires, so a follow-up sent from
+  // there can start the same plan twice. The settle boundary fires once and
+  // may request one continuation.
+
+  pi.on("agent_before_settle", async () => {
+    if (!state.pendingExecute || state.planSteps.length === 0) return;
+    state.pendingExecute = false;
+
+    const remaining = state.planSteps.filter((s) => !s.completed);
+    const list = remaining.map((s) => `${s.step}. ${s.text}`).join("\n");
+    const first = remaining[0];
+    return {
+      entries: [{
+        type: "custom_message" as const,
+        customType: "modes-execute",
+        content: `Execute the plan steps. Mark each with [DONE:n].\n\n${list}\n\nStart with step ${first?.step}: ${first?.text}`,
+        display: false,
+      }],
+      continue: true,
+    };
   });
 
   // ── Track DONE markers ────────────────────────────────────────────────
