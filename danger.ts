@@ -288,6 +288,31 @@ export function agentFileThreat(command: string, cwd: string, files: Set<string>
   return null;
 }
 
+/**
+ * True when `command` is a plain `rm` whose every target lies strictly inside
+ * `cwd` — routine cleanup inside the project the agent is working in, so the
+ * confirm prompt is just noise. Anything unverifiable still prompts: compound
+ * commands (`;`, `&&`, `|`, redirects, `$()`), shell expansion (`$VAR`, `~`,
+ * globs), targets outside `cwd`, and `cwd` itself.
+ * Exported for tests (tests/danger-guard.test.ts).
+ */
+export function rmInsideCwd(command: string, cwd: string): boolean {
+  // ponytail: lexicographic check, like the rest of this file — a symlink
+  // inside cwd pointing outside still counts as inside; realpath if abused.
+  const cmd = stripHeredocs(command).trim();
+  if (/\n/.test(command)) return false; // heredoc/multiline — don't reason about it
+  if (/[;&|<>`]|\$\(/.test(cmd)) return false; // compound: only bare `rm ...` is verifiable
+  const parsed = toolAndRest(cmd);
+  if (parsed.tool !== "rm") return false;
+  const targets = parsed.rest.filter((t) => !t.startsWith("-"));
+  if (targets.length === 0) return false;
+  return targets.every((t) => {
+    if (/[$~*?[\]{}]/.test(t)) return false; // expansion — the real target is unknowable
+    const abs = isAbsolute(t) ? resolve(t) : resolve(cwd, t);
+    return abs !== cwd && abs.startsWith(cwd + sep);
+  });
+}
+
 // ─── Kill protection ────────────────────────────────────────────────────────
 // The rm layer protects the agent's own files; kill inverts it — signalling a
 // process the agent spawned this session is routine cleanup (restart your own
@@ -452,6 +477,11 @@ export function initDangerGuard(pi: ExtensionAPI, getMode: () => AgentMode): voi
     const staticRule = matchBash(stripHeredocs(command), cfg.bashRules);
     const hardBlocked = staticRule !== null && staticRule.level === "block";
     if (!hardBlocked) {
+      // Deleting inside the working directory is the everyday case — allow it.
+      if (rmInsideCwd(command, ctx.cwd)) {
+        ctx.ui.notify("⚡ Delete inside cwd — allowed", "info");
+        return;
+      }
       // kill family: signalling a process the agent itself spawned is routine
       // cleanup — allow silently. Unowned PIDs, pkill/killall, process groups
       // and shell-expanded targets (kill $PID) get the prompt treatment too.

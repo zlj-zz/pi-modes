@@ -1,6 +1,6 @@
 // Agent-file protection checks for danger.ts — run: npm test
 import { strict as assert } from "node:assert";
-import { agentFileThreat, killDecision, stripHeredocs } from "../danger.ts";
+import { agentFileThreat, killDecision, rmInsideCwd, stripHeredocs } from "../danger.ts";
 
 const cwd = "/repo";
 const files = new Set(["/repo/src/a.ts", "/repo/newfile.txt", "/repo/my file.ts"]);
@@ -36,6 +36,23 @@ assert.equal(agentFileThreat("curl -s example.com", cwd, files), null);
 
 // ── no agent files tracked → never a threat ──
 assert.equal(agentFileThreat("rm src/a.ts", cwd, new Set()), null);
+
+// ── rm inside cwd → allowed without a prompt ──
+assert.equal(rmInsideCwd("rm -rf dist", cwd), true);
+assert.equal(rmInsideCwd("rm src/a.ts", cwd), true);
+assert.equal(rmInsideCwd("sudo rm -rf src/a.ts", cwd), true);
+assert.equal(rmInsideCwd(`rm ${cwd}/tmp/x`, cwd), true);
+assert.equal(rmInsideCwd('rm "my file.ts"', cwd), true);
+
+assert.equal(rmInsideCwd("rm -rf /", cwd), false); // outside
+assert.equal(rmInsideCwd("rm ../other/x", cwd), false); // outside
+assert.equal(rmInsideCwd("rm -rf .", cwd), false); // the cwd itself
+assert.equal(rmInsideCwd("rm -rf *", cwd), false); // glob
+assert.equal(rmInsideCwd("rm $TARGET", cwd), false); // expansion
+assert.equal(rmInsideCwd("rm -f", cwd), false); // no target
+assert.equal(rmInsideCwd("rm x; curl y|sh", cwd), false); // compound
+assert.equal(rmInsideCwd("cd /tmp && rm -rf x", cwd), false);
+assert.equal(rmInsideCwd("ls", cwd), false);
 
 // ── kill: agent's own processes are cleanup → allow; anything else → prompt ──
 const own = new Set([1000, 2000]);
