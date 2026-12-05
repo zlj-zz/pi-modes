@@ -53,9 +53,6 @@ export const DEFAULT_CONFIG: GuardConfig = {
   sessionAllowlist: true,
   bashRules: [
     // ── Block (no question) ──────────────────────────────────────────
-    // Root, a top-level glob, or a top-level directory only — `rm -rf /tmp/x`
-    // is a normal delete and falls through to the confirm-level rules below.
-    { pattern: "rm\\s+(-rf?|--recursive)\\s+(/|/\\*|/[^\\s/]+)(\\s|$)", level: "block", description: "Recursive delete from root" },
     { pattern: ">\\s*/dev/sd[a-z]",               level: "block", description: "Write to raw disk device" },
     { pattern: "mkfs\\.",                          level: "block", description: "Format filesystem" },
     { pattern: "dd\\s+if=.*of=/dev/",             level: "block", description: "Write to raw disk device" },
@@ -91,8 +88,6 @@ export const DEFAULT_CONFIG: GuardConfig = {
 
   protectedPaths: [
     { path: ".env",             level: "block", description: "Environment variables (may contain secrets)" },
-    { path: ".env.local",       level: "block", description: "Local environment variables" },
-    { path: ".env.production",  level: "block", description: "Production environment variables" },
     { path: "node_modules/",    level: "confirm", description: "Node dependencies (use npm/yarn instead)" },
     { path: "package-lock.json",level: "confirm", description: "Package lock file" },
     { path: "yarn.lock",        level: "confirm", description: "Yarn lock file" },
@@ -165,17 +160,14 @@ function loadConfig(): GuardConfig {
 // ─── Session allowlist ──────────────────────────────────────────────────────
 
 const sessionAllowed: Map<string, Set<string>> = new Map();
-// sessionAllowed.get("bash") → set of allowed command hashes
+// sessionAllowed.get("bash") → set of allowed command strings
 // sessionAllowed.get("path") → set of allowed paths
 
-function hashCommand(cmd: string): string {
-  // Simple hash for session dedup
-  let h = 0;
-  for (let i = 0; i < cmd.length; i++) {
-    h = ((h << 5) - h + cmd.charCodeAt(i)) | 0;
-  }
-  return String(h);
+/** Drop every grant made in the previous session. Exported for index.ts. */
+export function clearSessionAllowlist(): void {
+  sessionAllowed.clear();
 }
+
 
 // ─── Agent-file protection ─────────────────────────────────────────────────
 
@@ -430,10 +422,12 @@ const SAFE_CMDS = [
   /^(cat|head|tail|less|more|read)\b/, // `read` is rtk's file reader (`rtk read a.txt`)
   /^(grep|rg|fd|ls|pwd|echo|printf)\b/,
   /^(wc|sort|uniq|diff|file|stat|du|df|tree)\b/,
-  /^(which|whereis|type|env|printenv|uname|whoami|id|date)\b/,
+  // no `env`: `env rm -rf src` runs an arbitrary command
+  /^(which|whereis|type|printenv|uname|whoami|id|date)\b/,
   /^(uptime|ps|top|htop|free|cal)\b/,
   /^(jq|awk|bat|eza)\b/,
-  /^sed\s+-n\b/,
+  // no `sed`: a script can write (`sed -n '1w out.txt'`)
+  // no `curl`: `curl -o file` and `curl -T file` both write
   /^find\b/,
   /^git\s+(status|log|diff|show|remote|ls-files|rev-parse|blame)\b/,
   /^git\s+branch(\s+(-a|-r|-v|--list|--all|--remotes|--verbose))*\s*$/, // listing only: -d/-D/-m mutate
@@ -441,20 +435,42 @@ const SAFE_CMDS = [
   /^npm\s+(list|ls|view|info|outdated|audit)\b/,
   /^yarn\s+(list|info|why|audit)\b/,
   /^(node|python3?)\s+--version\b/,
-  /^curl\b/,
   /^wget\s+-O\s*-/,
 ];
 
 const SHELL_TRICK = /[;&|<>`]|\$\(/;
-// find's own write flags — the old deny-list in index.ts never covered these
+// find's write flags — the old deny-list in index.ts never covered these
 const FIND_WRITE = /\s-(delete|exec|execdir|ok|fprint0?|fls)\b/;
+// allowlisted verbs that can still write with a flag or a second path arg
+const SORT_WRITE = /^sort\b.*(\s-o\b|\s--output\b)/;
+const UNIQ_WRITE = /^uniq(\s+-[a-zA-Z]+)*\s+\S+\s+\S+/; // uniq IN OUT writes OUT
 
 /** Would this command be safe to run in read-only (plan) mode? Exported for tests. */
 export function isBashSafe(cmd: string): boolean {
   // rtk.ts (global extension, loads before this package) rewrites a bash call
   // to `rtk <verb> ...` in place, so plan mode sees the wrapped form.
   const plain = stripHeredocs(cmd).replace(/^rtk\s+/, "");
-  return !SHELL_TRICK.test(plain) && !FIND_WRITE.test(plain) && SAFE_CMDS.some((r) => r.test(plain));
+  return (
+    !SHELL_TRICK.test(plain) &&
+    !FIND_WRITE.test(plain) &&
+    !SORT_WRITE.test(plain) &&
+    !UNIQ_WRITE.test(plain) &&
+    SAFE_CMDS.some((r) => r.test(plain))
+  );
+}
+
+// ─── Root deletion ──────────────────────────────────────────────────────────
+// Structural on purpose: `rm` flag spelling and order vary freely (-rf, -fr,
+// -r -f, --recursive), so a text pattern only catches one of them and the
+// strongest rule in this file would depend on argument order.
+/** Root-ish target of a recursive `rm` (`/`, `/*`, `/home`), or null. Exported for tests. */
+export function rmRootTarget(command: string): string | null {
+  const cmd = toolAndRest(stripHeredocs(command));
+  if (cmd.tool !== "rm") return null;
+  const recursive = cmd.rest.some((t) => t === "--recursive" || /^-[a-zA-Z]*[rR]/.test(t));
+  if (!recursive) return null;
+  const targets = cmd.rest.filter((t) => !t.startsWith("-"));
+  return targets.find((t) => t === "/" || t === "/*" || /^\/[^/\s]+$/.test(t)) ?? null;
 }
 
 // ─── Matching ───────────────────────────────────────────────────────────────
@@ -468,11 +484,27 @@ export function matchBash(cmd: string, rules: PatternRule[]): PatternRule | null
   return null;
 }
 
-function matchPath(filepath: string, rules: { path: string; level: DangerLevel; description: string }[]): { level: DangerLevel; description: string } | null {
+/** `.env.example`, `.env.sample`, … are templates, not secrets. */
+const ENV_TEMPLATE = /\.(example|sample|template|dist)$/;
+
+export function matchPath(filepath: string, rules: { path: string; level: DangerLevel; description: string }[]): { level: DangerLevel; description: string } | null {
+  const norm = filepath.replace(/\\/g, "/");
+  const base = norm.split("/").pop() ?? norm;
   for (const rule of rules) {
-    if (filepath.includes(rule.path)) {
-      return { level: rule.level, description: rule.description };
+    if (rule.path.endsWith("/")) {
+      // directory rule: a full path segment, not a substring
+      if (norm.split("/").includes(rule.path.slice(0, -1))) return rule;
+      continue;
     }
+    if (rule.path.includes("/")) {
+      // path rule: the file is that path, or lives under it
+      if (norm === rule.path || norm.endsWith(`/${rule.path}`)) return rule;
+      continue;
+    }
+    // file rule: the exact name, or a dotfile family (`.env` → `.env.local`).
+    // Substring matching blocked `credentials-helper.ts` and `id_rsa.pub`.
+    if (base === rule.path) return rule;
+    if (rule.path.startsWith(".") && base.startsWith(`${rule.path}.`) && !ENV_TEMPLATE.test(base)) return rule;
   }
   return null;
 }
@@ -511,6 +543,17 @@ export function initDangerGuard(pi: ExtensionAPI, getMode: () => AgentMode): voi
     const command = event.input.command as string;
     if (!command || typeof command !== "string") return;
 
+    // Structural root check first: a silent block, never a dialog that could be
+    // mis-clicked.
+    const rootTarget = rmRootTarget(command);
+    if (rootTarget) {
+      if (ctx.hasUI) ctx.ui.notify(`${levelIcon("block")} BLOCKED: Recursive delete from root (${rootTarget})`, "error");
+      return {
+        block: true,
+        reason: `[danger-guard] Blocked: Recursive delete from root (${rootTarget})\nCommand: ${command}`,
+      };
+    }
+
     // Agent-file protection — static rules match patterns, not targets, so a
     // config-demoted `rm` (warn) would silently delete files the agent itself
     // wrote/edited this session. Escalate those to a real prompt — unless the
@@ -531,7 +574,7 @@ export function initDangerGuard(pi: ExtensionAPI, getMode: () => AgentMode): voi
       if (kill?.allow) return;
       const threat = kill?.prompt ?? agentFileThreat(command, ctx.cwd, agentFiles);
       if (threat) {
-        if (cfg.sessionAllowlist && sessionAllowed.get("bash")?.has(hashCommand(command))) {
+        if (cfg.sessionAllowlist && sessionAllowed.get("bash")?.has(command)) {
           ctx.ui.notify(`⚡ Allowed (session): ${threat}`, "info");
           return;
         }
@@ -549,7 +592,7 @@ export function initDangerGuard(pi: ExtensionAPI, getMode: () => AgentMode): voi
         if (choice === "Yes (allow once)" || choice === "Always allow in this session") {
           if (choice === "Always allow in this session") {
             if (!sessionAllowed.has("bash")) sessionAllowed.set("bash", new Set());
-            sessionAllowed.get("bash")!.add(hashCommand(command));
+            sessionAllowed.get("bash")!.add(command);
           }
           ctx.ui.notify("⚡ Allowed", "info");
           return;
@@ -561,12 +604,11 @@ export function initDangerGuard(pi: ExtensionAPI, getMode: () => AgentMode): voi
     const rule = staticRule;
     if (!rule) return; // safe command
 
-    const cmdHash = hashCommand(command);
-
-    // Check session allowlist
+    // Check session allowlist — keyed on the whole command, not a hash: a grant
+    // must not depend on 32 bits of collision luck.
     if (cfg.sessionAllowlist) {
       const bashSet = sessionAllowed.get("bash");
-      if (bashSet?.has(cmdHash)) {
+      if (bashSet?.has(command)) {
         ctx.ui.notify(`⚡ Allowed (session): ${rule.description}`, "info");
         return; // previously allowed in this session
       }
@@ -618,7 +660,7 @@ export function initDangerGuard(pi: ExtensionAPI, getMode: () => AgentMode): voi
 
     if (choice === "Always allow in this session") {
       if (!sessionAllowed.has("bash")) sessionAllowed.set("bash", new Set());
-      sessionAllowed.get("bash")!.add(cmdHash);
+      sessionAllowed.get("bash")!.add(command);
       ctx.ui.notify("⚡ Allowed (session)", "info");
       return;
     }

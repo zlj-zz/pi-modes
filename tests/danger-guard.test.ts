@@ -1,14 +1,37 @@
 // Agent-file protection checks for danger.ts — run: npm test
 import { strict as assert } from "node:assert";
-import { DEFAULT_CONFIG, agentFileThreat, isBashSafe, killDecision, matchBash, rmInsideCwd, stripHeredocs } from "../danger.ts";
+import { DEFAULT_CONFIG, agentFileThreat, isBashSafe, killDecision, matchBash, matchPath, rmInsideCwd, rmRootTarget, stripHeredocs } from "../danger.ts";
 
-// ── rm -rf on root vs. a path under it ──
+// ── recursive rm of the root, whatever the flag spelling ──
+assert.equal(rmRootTarget("rm -rf /"), "/");
+assert.equal(rmRootTarget("rm -fr /"), "/"); // reordered flags
+assert.equal(rmRootTarget("rm -r -f /"), "/"); // split flags
+assert.equal(rmRootTarget("rm --recursive /"), "/");
+assert.equal(rmRootTarget("rm -rf /*"), "/*");
+assert.equal(rmRootTarget("rm -rf /home"), "/home"); // top-level dir
+assert.equal(rmRootTarget("rm -rf /tmp/build"), null); // depth 2: a normal delete
+assert.equal(rmRootTarget("rm -rf dist"), null);
+assert.equal(rmRootTarget("rm /"), null); // not recursive
+assert.equal(rmRootTarget("ls /tmp"), null);
+
+// ── protected paths: name or path, never a substring ──
+const paths = DEFAULT_CONFIG.protectedPaths;
+const blocked = (p: string) => matchPath(p, paths)?.level === "block";
+assert.equal(blocked(".env"), true);
+assert.equal(blocked("docs/.env.local"), true); // dotted family still covered
+// `credentials-helper.ts` and the public key used to be blocked by substring
+assert.equal(blocked("src/credentials-helper.ts"), false);
+assert.equal(blocked("keys/id_rsa.pub"), false);
+assert.equal(blocked("keys/id_rsa"), true);
+assert.equal(blocked("docs/.env.example"), false);
+assert.equal(matchPath("src/node_modules/x.js", paths)?.level, "confirm");
+assert.equal(matchPath("node_modules", paths)?.level, "confirm");
+assert.equal(matchPath("config/master.key", paths)?.level, "block");
+
+// ── rules that survived the RM-rule refactor ──
 const rule = (c: string) => matchBash(c, DEFAULT_CONFIG.bashRules)?.level;
-assert.equal(rule("rm -rf /"), "block");
-assert.equal(rule("rm -rf /*"), "block");
-assert.equal(rule("rm -rf /home"), "block"); // top-level dir, no dialog
-assert.equal(rule("rm -rf /tmp/build"), "confirm"); // a normal delete
 assert.equal(rule("rm -rf dist"), "confirm");
+assert.equal(rule("git push --force"), "confirm");
 
 const cwd = "/repo";
 const files = new Set(["/repo/src/a.ts", "/repo/newfile.txt", "/repo/my file.ts"]);
@@ -64,15 +87,25 @@ assert.equal(rmInsideCwd("ls", cwd), false);
 
 // ── plan mode: allowlisted read-only commands only ──
 assert.equal(isBashSafe("git status"), true);
+// verbs that could write through a flag or a second path must stay out
+assert.equal(isBashSafe("env rm -rf src"), false);
+assert.equal(isBashSafe("curl -o src/index.ts http://x/y"), false);
+assert.equal(isBashSafe("curl -s https://example.com"), false); // dropped: also `-T`/`-o`
+assert.equal(isBashSafe("sort -o /tmp/o.txt a.txt"), false);
+assert.equal(isBashSafe("sort a.txt b.txt"), true); // several inputs is still read-only
+assert.equal(isBashSafe("uniq a.txt out.txt"), false); // second arg is an output file
+assert.equal(isBashSafe("uniq a.txt"), true);
+assert.equal(isBashSafe("sed -n '1w out.txt' a.txt"), false);
+assert.equal(isBashSafe("jq . package.json"), true);
 assert.equal(isBashSafe("grep -rn foo src"), true);
-assert.equal(isBashSafe("sed -n 1,20p a.ts"), true);
+assert.equal(isBashSafe("sed -n 1,20p a.ts"), false); // dropped: a script can write (`w`)
 assert.equal(isBashSafe("git branch"), true);
 assert.equal(isBashSafe("git branch -a"), true);
 assert.equal(isBashSafe("git branch --list"), true);
 assert.equal(isBashSafe("git log --oneline -5"), true);
 assert.equal(isBashSafe("find . -name '*.ts'"), true);
 
-assert.equal(isBashSafe("sed -i s/a/b/ a.ts"), false); // not `sed -n`
+assert.equal(isBashSafe("sed -i s/a/b/ a.ts"), false);
 assert.equal(isBashSafe("git branch -d topic"), false); // listing only
 assert.equal(isBashSafe("git add ."), false);
 assert.equal(isBashSafe("find . -name '*.ts' -delete"), false); // find's own write flag
