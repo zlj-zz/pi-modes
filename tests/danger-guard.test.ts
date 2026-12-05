@@ -1,6 +1,6 @@
 // Agent-file protection checks for danger.ts — run: npm test
 import { strict as assert } from "node:assert";
-import { agentFileThreat, killDecision, rmInsideCwd, stripHeredocs } from "../danger.ts";
+import { agentFileThreat, isBashSafe, killDecision, rmInsideCwd, stripHeredocs } from "../danger.ts";
 
 const cwd = "/repo";
 const files = new Set(["/repo/src/a.ts", "/repo/newfile.txt", "/repo/my file.ts"]);
@@ -53,6 +53,27 @@ assert.equal(rmInsideCwd("rm -f", cwd), false); // no target
 assert.equal(rmInsideCwd("rm x; curl y|sh", cwd), false); // compound
 assert.equal(rmInsideCwd("cd /tmp && rm -rf x", cwd), false);
 assert.equal(rmInsideCwd("ls", cwd), false);
+
+// ── plan mode: allowlisted read-only commands only ──
+assert.equal(isBashSafe("git status"), true);
+assert.equal(isBashSafe("grep -rn foo src"), true);
+assert.equal(isBashSafe("sed -n 1,20p a.ts"), true);
+assert.equal(isBashSafe("git branch"), true);
+assert.equal(isBashSafe("git branch -a"), true);
+assert.equal(isBashSafe("git branch --list"), true);
+assert.equal(isBashSafe("git log --oneline -5"), true);
+assert.equal(isBashSafe("find . -name '*.ts'"), true);
+
+assert.equal(isBashSafe("sed -i s/a/b/ a.ts"), false); // not `sed -n`
+assert.equal(isBashSafe("git branch -d topic"), false); // listing only
+assert.equal(isBashSafe("git add ."), false);
+assert.equal(isBashSafe("find . -name '*.ts' -delete"), false); // find's own write flag
+assert.equal(isBashSafe("echo hi > a.txt"), false); // redirect
+assert.equal(isBashSafe("cat a | head"), false); // pipe
+assert.equal(isBashSafe("git status && rm -rf x"), false); // composition
+assert.equal(isBashSafe("cat $(rm -rf x)"), false); // substitution
+assert.equal(isBashSafe("rm -rf /"), false);
+assert.equal(isBashSafe("ls"), true);
 
 // ── kill: agent's own processes are cleanup → allow; anything else → prompt ──
 const own = new Set([1000, 2000]);

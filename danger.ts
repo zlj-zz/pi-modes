@@ -415,6 +415,44 @@ export function stripHeredocs(cmd: string): string {
     .join("\n");
 }
 
+// ─── Plan-mode bash policy ──────────────────────────────────────────────────
+// Plan mode is read-only, so it needs an allowlist ("this verb cannot write"),
+// not the denylist above ("this verb is dangerous") — the two used to live in
+// separate files and drift. An allowlisted verb only stays read-only when it
+// runs on its own, so composition, redirection, substitution and pipes are
+// rejected outright.
+// ponytail: read-only pipelines (`cat x | head`) are blocked too — allowlist
+// segments if that ever bites. `git diff --output=f` is still a write route.
+
+const SAFE_CMDS = [
+  /^(cat|head|tail|less|more)\b/,
+  /^(grep|rg|fd|ls|pwd|echo|printf)\b/,
+  /^(wc|sort|uniq|diff|file|stat|du|df|tree)\b/,
+  /^(which|whereis|type|env|printenv|uname|whoami|id|date)\b/,
+  /^(uptime|ps|top|htop|free|cal)\b/,
+  /^(jq|awk|bat|eza)\b/,
+  /^sed\s+-n\b/,
+  /^find\b/,
+  /^git\s+(status|log|diff|show|remote|ls-files|rev-parse|blame)\b/,
+  /^git\s+branch(\s+(-a|-r|-v|--list|--all|--remotes|--verbose))*\s*$/, // listing only: -d/-D/-m mutate
+  /^git\s+config\s+--get\b/,
+  /^npm\s+(list|ls|view|info|outdated|audit)\b/,
+  /^yarn\s+(list|info|why|audit)\b/,
+  /^(node|python3?)\s+--version\b/,
+  /^curl\b/,
+  /^wget\s+-O\s*-/,
+];
+
+const SHELL_TRICK = /[;&|<>`]|\$\(/;
+// find's own write flags — the old deny-list in index.ts never covered these
+const FIND_WRITE = /\s-(delete|exec|execdir|ok|fprint0?|fls)\b/;
+
+/** Would this command be safe to run in read-only (plan) mode? Exported for tests. */
+export function isBashSafe(cmd: string): boolean {
+  const plain = stripHeredocs(cmd);
+  return !SHELL_TRICK.test(plain) && !FIND_WRITE.test(plain) && SAFE_CMDS.some((r) => r.test(plain));
+}
+
 // ─── Matching ───────────────────────────────────────────────────────────────
 
 function matchBash(cmd: string, rules: PatternRule[]): PatternRule | null {

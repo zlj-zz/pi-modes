@@ -18,7 +18,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Key } from "@earendil-works/pi-tui";
-import { initDangerGuard } from "./danger.ts";
+import { initDangerGuard, isBashSafe } from "./danger.ts";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -59,48 +59,7 @@ const MAX_FAILURES = 3;
 // Session allowlist for manual mode
 const manualAllowed: Set<string> = new Set();
 
-// ─── Tool sets ─────────────────────────────────────────────────────────────
-
-// ─── Bash safety ───────────────────────────────────────────────────────────
-
-const DESTRUCTIVE = [
-  /\brm\b/i, /\brmdir\b/i, /\bmv\b/i, /\bcp\b/i, /\bmkdir\b/i, /\btouch\b/i,
-  /\bchmod\b/i, /\bchown\b/i, /\bchgrp\b/i, /\bln\b/i, /\btee\b/i, /\btruncate\b/i,
-  /\bdd\b/i, /\bshred\b/i,
-  /(^|[^<])>(?!>)/, />>/,
-  /\bnpm\s+(install|uninstall|ci|link|update|publish|deprecate)/i,
-  /\byarn\s+(add|remove|install|publish)/i,
-  /\bpnpm\s+(add|remove|install|publish)/i,
-  /\bpip\s+(install|uninstall)/i,
-  /\bapt(-get)?\s+(install|remove|purge|update|upgrade)/i,
-  /\bbrew\s+(install|uninstall|upgrade)/i,
-  /\bgit\s+(add|commit|push|pull|merge|rebase|reset|checkout|branch\s+-[dD]|stash|cherry-pick|revert|tag|init|clone)/i,
-  /\bsudo\b/i, /\bsu\b/i, /\bkill\b/i, /\bpkill\b/i, /\bkillall\b/i,
-  /\breboot\b/i, /\bshutdown\b/i,
-  /\bsystemctl\s+(start|stop|restart|enable|disable)/i,
-  /\bservice\s+\S+\s+(start|stop|restart)/i,
-  /\b(vim?|nano|emacs|code|subl)\b/i,
-  /\bcurl\s+.*\|(ba)?sh/, /\bwget\s+.*\|(ba)?sh/,
-];
-
-const SAFE_CMDS = [
-  /^(cat|head|tail|less|more)\b/, /^(grep|rg|find|fd|ls|pwd|echo|printf)\b/,
-  /^(wc|sort|uniq|diff|file|stat|du|df|tree)\b/,
-  /^(which|whereis|type|env|printenv|uname|whoami|id|date)\b/,
-  /^(uptime|ps|top|htop|free|cal)\b/,
-  /^git\s+(status|log|diff|show|branch|remote|config\s+--get|ls-)/i,
-  /^npm\s+(list|ls|view|info|outdated|audit)/i,
-  /^yarn\s+(list|info|why|audit)/i,
-  /^node\s+--version/i, /^python\s+--version/i,
-  /^curl\s/i, /^wget\s+-O\s*-/i,
-  /^(jq|sed\s+-n|awk|bat|eza)\b/,
-];
-
-function isBashSafe(cmd: string): boolean {
-  return !DESTRUCTIVE.some((r) => r.test(cmd)) && SAFE_CMDS.some((r) => r.test(cmd));
-}
-
-// ─── Tool management ────────────────────────────────────────────────────────
+// ─── Tool management ───────────────────────────────────────────────────────
 
 function restrictTools(): void {
   if (state.toolsBeforeRestricted !== undefined) return; // already saved
