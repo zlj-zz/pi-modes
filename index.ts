@@ -31,7 +31,6 @@ interface ModeState {
   planSteps: PlanStep[];
   executing: boolean;
   failureCount: number;
-  lastError: string;
   // Saved tool state for restore
   toolsBeforeRestricted?: string[];
 }
@@ -49,7 +48,6 @@ let state: ModeState = {
   planSteps: [],
   executing: false,
   failureCount: 0,
-  lastError: "",
 };
 
 let _pi: ExtensionAPI;
@@ -58,10 +56,7 @@ const MAX_FAILURES = 3;
 // Session allowlist for manual mode
 const manualAllowed: Set<string> = new Set();
 
-// ─── Tool sets ──────────────────────────────────────────────────────────────
-
-const EDIT_TOOLS = ["read", "bash", "edit", "write"];
-const ALL_TOOL_NAMES = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+// ─── Tool sets ─────────────────────────────────────────────────────────────
 
 // ─── Bash safety ───────────────────────────────────────────────────────────
 
@@ -184,7 +179,6 @@ function persist(): void {
     planSteps: state.planSteps,
     executing: state.executing,
     failureCount: state.failureCount,
-    lastError: state.lastError,
     toolsBeforeRestricted: state.toolsBeforeRestricted,
   });
 }
@@ -647,9 +641,17 @@ export default function modesExtension(pi: ExtensionAPI): void {
   // ── Failure tracking ──────────────────────────────────────────────────
 
   pi.on("tool_execution_end", async (event, ctx) => {
-    if (!state.executing || !event.isError) return;
+    if (!state.executing) return;
+    if (!event.isError) {
+      // reset, so the counter really counts *consecutive* failures
+      if (state.failureCount > 0) {
+        state.failureCount = 0;
+        updateUI(ctx);
+        persist();
+      }
+      return;
+    }
     state.failureCount++;
-    state.lastError = event.toolName + ": " + (event.result?.content ?? "error");
     updateUI(ctx);
     persist();
     if (state.failureCount >= MAX_FAILURES) {
@@ -678,7 +680,6 @@ export default function modesExtension(pi: ExtensionAPI): void {
       state.planSteps = d.planSteps ?? state.planSteps;
       state.executing = d.executing ?? state.executing;
       state.failureCount = d.failureCount ?? state.failureCount;
-      state.lastError = d.lastError ?? state.lastError;
 
       // Re-scan for DONE markers — only messages after the current plan was created,
       // so [DONE:n] markers from earlier plans don't leak into this one.
