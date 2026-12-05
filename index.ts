@@ -19,6 +19,7 @@ import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Key } from "@earendil-works/pi-tui";
 import { clearSessionAllowlist, initDangerGuard, isBashSafe } from "./danger.ts";
+import { displayStep, extractSteps, markDone, type PlanStep } from "./plan.ts";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -36,12 +37,6 @@ interface ModeState {
   pendingExecute?: boolean;
   // Saved tool state for restore
   toolsBeforeRestricted?: string[];
-}
-
-interface PlanStep {
-  step: number;
-  text: string;
-  completed: boolean;
 }
 
 // ─── State ──────────────────────────────────────────────────────────────────
@@ -88,51 +83,6 @@ function restoreTools(): void {
   }
 }
 
-// ─── Plan step extraction ──────────────────────────────────────────────────
-
-function cleanStepText(text: string): string {
-  let cleaned = text
-    .replace(/\*{1,2}([^*]+)\*{1,2}/g, "$1") // Remove bold/italic
-    .replace(/`([^`]+)`/g, "$1") // Remove inline code
-    .replace(
-      /^(Use|Run|Execute|Create|Write|Read|Check|Verify|Update|Modify|Add|Remove|Delete|Install)\s+(the\s+)?/i,
-      "",
-    )
-    .replace(/\s+/g, " ")
-    .trim();
-
-  if (cleaned.length > 0) cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
-  if (cleaned.length > 50) cleaned = `${cleaned.slice(0, 47)}...`;
-  return cleaned;
-}
-
-function extractSteps(text: string): PlanStep[] {
-  const items: PlanStep[] = [];
-  const m = text.match(/\*{0,2}Plan:\*{0,2}\s*\n/i);
-  if (!m) return items;
-
-  const section = text.slice(text.indexOf(m[0]) + m[0].length);
-  for (const match of section.matchAll(/^\s*(\d+)[.)]\s+\*{0,2}([^*\n]+)/gm)) {
-    const raw = match[2].trim().replace(/\*{1,2}$/, "").trim();
-    // Skip items that are unlikely to be plan steps (code refs, commands, bullets)
-    if (raw.length <= 5 || raw.startsWith("`") || raw.startsWith("/") || raw.startsWith("-")) continue;
-    const cleaned = cleanStepText(raw);
-    if (cleaned.length < 3) continue;
-    items.push({ step: items.length + 1, text: cleaned, completed: false });
-  }
-  return items;
-}
-
-function markDone(text: string, steps: PlanStep[]): number {
-  let count = 0;
-  for (const m of text.matchAll(/\[DONE:(\d+)\]/gi)) {
-    const n = Number(m[1]);
-    const s = steps.find((s) => s.step === n);
-    if (s && !s.completed) { s.completed = true; count++; }
-  }
-  return count;
-}
-
 // ─── Persistence ────────────────────────────────────────────────────────────
 
 function persist(): void {
@@ -141,6 +91,9 @@ function persist(): void {
     planSteps: state.planSteps,
     executing: state.executing,
     failureCount: state.failureCount,
+    // Read back on session restore: pi carries the restricted tool list across
+    // /reload, so without the snapshot an edit-mode session could never get
+    // write/edit back.
     toolsBeforeRestricted: state.toolsBeforeRestricted,
   });
 }
@@ -205,8 +158,8 @@ function updateUI(ctx: ExtensionContext): void {
   if (hasPlan) {
     const lines = state.planSteps.map((s) =>
       s.completed
-        ? theme.fg("success", "☑ ") + theme.fg("muted", theme.strikethrough(s.text))
-        : theme.fg("muted", "☐ ") + s.text
+        ? theme.fg("success", "☑ ") + theme.fg("muted", theme.strikethrough(displayStep(s.text)))
+        : theme.fg("muted", "☐ ") + displayStep(s.text)
     );
     if (state.failureCount > 0) {
       lines.push("");
@@ -215,7 +168,7 @@ function updateUI(ctx: ExtensionContext): void {
     ctx.ui.setWidget("modes-plan", lines);
   } else if (state.planSteps.length > 0 && !state.executing) {
     // Plan ready but not executing
-    const lines = state.planSteps.map((s) => theme.fg("muted", `☐ ${s.text}`));
+    const lines = state.planSteps.map((s) => theme.fg("muted", `☐ ${displayStep(s.text)}`));
     lines.push("");
     lines.push(theme.fg("dim", "Use /mode edit to start execution"));
     ctx.ui.setWidget("modes-plan", lines);
@@ -331,7 +284,7 @@ export default function modesExtension(pi: ExtensionAPI): void {
   // ── CLI flag ──────────────────────────────────────────────────────────
 
   pi.registerFlag("mode", {
-    description: "Start in a specific mode (auto, plan, edit, ask)",
+    description: `Start in a specific mode (${MODES.join(", ")})`,
     type: "string",
     default: "",
   });
@@ -339,7 +292,7 @@ export default function modesExtension(pi: ExtensionAPI): void {
   // ── Commands ──────────────────────────────────────────────────────────
 
   pi.registerCommand("mode", {
-    description: "Switch agent mode: auto | plan | edit | ask",
+    description: `Switch agent mode: ${MODES.join(" | ")}`,
     handler: async (args, ctx) => {
       const arg = args.trim().toLowerCase();
       if (!arg) {
@@ -353,7 +306,7 @@ export default function modesExtension(pi: ExtensionAPI): void {
       if (MODES.includes(arg as AgentMode)) {
         switchMode(arg as AgentMode, ctx);
       } else {
-        ctx.ui.notify(`Unknown mode: ${arg}. Use auto, plan, edit, or ask.`, "error");
+        ctx.ui.notify(`Unknown mode: ${arg}. Use ${MODES.join(", ")}.`, "error");
       }
     },
   });
@@ -637,6 +590,9 @@ export default function modesExtension(pi: ExtensionAPI): void {
 
   pi.on("tool_execution_end", async (event, ctx) => {
     if (!state.executing) return;
+    // `durationMs` is absent when the tool never ran (declined by the user,
+    // blocked by plan mode). Those are decisions, not failures.
+    if (event.durationMs === undefined) return;
     if (!event.isError) {
       // reset, so the counter really counts *consecutive* failures
       if (state.failureCount > 0) {
@@ -650,14 +606,18 @@ export default function modesExtension(pi: ExtensionAPI): void {
     updateUI(ctx);
     persist();
     if (state.failureCount >= MAX_FAILURES) {
-      ctx.ui.notify(`⚠ ${MAX_FAILURES} consecutive failures! Pausing.`, "error");
+      ctx.ui.notify(`⚠ ${MAX_FAILURES} failures in a row — check the last error before continuing`, "error");
     }
   });
 
   // ── Session restore ───────────────────────────────────────────────────
 
-  pi.on("session_start", async (_event, ctx) => {
-    const flag = pi.getFlag("mode");
+  pi.on("session_start", async (event, ctx) => {
+    // Skip --mode only when an existing session takes over: there the saved
+    // mode is the user's later choice. On startup and /reload it must apply —
+    // pi carries the restricted tool list across a reload, so ignoring it would
+    // leave the footer and the real tool set disagreeing.
+    const flag = ["new", "resume", "fork"].includes(event.reason) ? "" : pi.getFlag("mode");
     if (flag && MODES.includes(flag as AgentMode)) {
       state.mode = flag as AgentMode;
       if (flag === "plan" || flag === "ask") restrictTools();
@@ -675,6 +635,7 @@ export default function modesExtension(pi: ExtensionAPI): void {
       state.planSteps = d.planSteps ?? state.planSteps;
       state.executing = d.executing ?? state.executing;
       state.failureCount = d.failureCount ?? state.failureCount;
+      if (d.toolsBeforeRestricted) state.toolsBeforeRestricted = d.toolsBeforeRestricted;
 
       // Re-scan for DONE markers — only messages after the current plan was created,
       // so [DONE:n] markers from earlier plans don't leak into this one.
@@ -699,6 +660,9 @@ export default function modesExtension(pi: ExtensionAPI): void {
         markDone(allText, state.planSteps);
       }
 
+      // Undo whatever the flag (or the carried-over runtime) restricted, then
+      // apply the mode that actually won.
+      restoreTools();
       if (state.mode === "plan" || state.mode === "ask") restrictTools();
     }
 

@@ -138,7 +138,7 @@ function stripJsonc(src: string): string {
   return out.join("");
 }
 
-function loadConfig(): GuardConfig {
+export function loadConfig(): GuardConfig {
   const home = homedir();
   const candidates = [
     process.env["DANGER_GUARD_CONFIG"],
@@ -155,8 +155,16 @@ function loadConfig(): GuardConfig {
         const obj = JSON.parse(stripJsonc(raw));
         return {
           sessionAllowlist: obj.sessionAllowlist ?? DEFAULT_CONFIG.sessionAllowlist,
-          bashRules: obj.bashRules ?? DEFAULT_CONFIG.bashRules,
-          protectedPaths: obj.protectedPaths ?? DEFAULT_CONFIG.protectedPaths,
+          // Append, never replace: one custom rule must not disarm the default
+          // rules. User rules sit between the hard blocks and the softer
+          // defaults, so `{"pattern":"\\bsudo\\b","level":"warn"}` still demotes
+          // sudo while `rm -rf /` cannot be talked out of "block".
+          bashRules: [
+            ...DEFAULT_CONFIG.bashRules.filter((r) => r.level === "block"),
+            ...(obj.bashRules ?? []),
+            ...DEFAULT_CONFIG.bashRules.filter((r) => r.level !== "block"),
+          ],
+          protectedPaths: [...DEFAULT_CONFIG.protectedPaths, ...(obj.protectedPaths ?? [])],
         };
       } catch { /* ignore parse errors, use defaults */ }
     }
@@ -603,8 +611,8 @@ export function initDangerGuard(pi: ExtensionAPI, getMode: () => AgentMode): voi
     }
 
     // Agent-file protection — static rules match patterns, not targets, so a
-    // config-demoted `rm` (warn) would silently delete files the agent itself
-    // wrote/edited this session. Escalate those to a real prompt — unless the
+    // `rm` demoted in config (warn/confirm) would silently delete files the
+    // agent itself wrote/edited this session. Escalate those to a real prompt — unless the
     // configured rule already hard-blocks (rm -rf / must stay a silent block,
     // never a dialog that could be mis-clicked past).
     const staticRule = matchBash(stripHeredocs(command), cfg.bashRules);

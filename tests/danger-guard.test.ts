@@ -1,6 +1,9 @@
 // Agent-file protection checks for danger.ts — run: npm test
 import { strict as assert } from "node:assert";
-import { DEFAULT_CONFIG, agentFileThreat, isBashSafe, killDecision, matchBash, matchPath, rmHitsProtected, rmInsideCwd, rmRootTarget, stripHeredocs } from "../danger.ts";
+import { writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DEFAULT_CONFIG, agentFileThreat, isBashSafe, killDecision, loadConfig, matchBash, matchPath, rmHitsProtected, rmInsideCwd, rmRootTarget, stripHeredocs } from "../danger.ts";
 
 // ── recursive rm of the root, whatever the flag spelling ──
 assert.equal(rmRootTarget("rm -rf /"), "/");
@@ -222,3 +225,31 @@ assert.ok(hd.includes("cat > /tmp/m.txt") && hd.includes("echo done")); // outer
 assert.equal(stripHeredocs("rm -rf src/a.ts"), "rm -rf src/a.ts"); // real rm untouched
 
 console.log("danger-guard agent-file checks: OK");
+
+// ── a config file adds rules, it never replaces the defaults ──
+const dir = mkdtempSync(join(tmpdir(), "pi-modes-cfg-"));
+const cfgPath = join(dir, "guard.jsonc");
+writeFileSync(cfgPath, JSON.stringify({
+  bashRules: [{ pattern: "\\bsudo\\b", level: "warn", description: "sudo (demoted)" }],
+  protectedPaths: [{ path: "deploy.key", level: "block", description: "deploy key" }],
+}));
+process.env["DANGER_GUARD_CONFIG"] = cfgPath;
+const cfg = loadConfig();
+delete process.env["DANGER_GUARD_CONFIG"];
+rmSync(dir, { recursive: true, force: true });
+
+assert.equal(matchBash("rm -rf /", cfg.bashRules)?.level, "block"); // default block survives
+assert.equal(matchBash("rm -rf dist", cfg.bashRules)?.level, "confirm"); // default confirm survives
+assert.equal(matchBash("sudo rm x", cfg.bashRules)?.level, "warn"); // a demotion still works
+assert.equal(matchPath(".env", cfg.protectedPaths)?.level, "block"); // default path survives
+assert.equal(matchPath("id_rsa", cfg.protectedPaths)?.level, "block");
+assert.equal(matchPath("deploy.key", cfg.protectedPaths)?.level, "block"); // user path added
+
+// a hard block cannot be demoted by a user rule (ordering, not trust)
+const blockCfg = [{ pattern: "\\brm\\b", level: "warn" as const, description: "rm (demoted)" }];
+const ordered = [
+  ...DEFAULT_CONFIG.bashRules.filter((r) => r.level === "block"),
+  ...blockCfg,
+  ...DEFAULT_CONFIG.bashRules.filter((r) => r.level !== "block"),
+];
+assert.equal(matchBash("rm -rf /", ordered)?.level, "block");

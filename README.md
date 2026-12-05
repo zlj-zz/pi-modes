@@ -52,6 +52,8 @@ Five agent modes inspired by Claude Code.
 2. Before EACH tool call → confirm dialog appears
 3. Options: Allow once / Always in this session / Block
 4. Allowlist resets on mode switch
+
+### Ask mode
 1. All tool calls blocked
 2. Agent answers from knowledge only
 3. Fast, no tool overhead
@@ -106,13 +108,13 @@ process groups and shell-expanded targets (`kill $PID`) still prompt.
 
 ### Config
 
-Override defaults with `~/.config/agent-hud/danger-guard.jsonc` (path kept for backward compatibility with `pi-danger-guard`):
+Add rules on top of the defaults with `~/.config/agent-hud/danger-guard.jsonc` (path kept for backward compatibility with `pi-danger-guard`). `bashRules` is **merged**: the built-in block rules come first, then yours, then the built-in confirm/warn rules. A custom rule can therefore demote `sudo` or `rm`, but it can never turn a hard block (`rm -rf /`, raw disk writes) into a prompt:
 
 ```jsonc
 {
   "sessionAllowlist": true,
   "bashRules": [
-    // add custom rules
+    // merged between the built-in block and confirm/warn rules
   ],
   "protectedPaths": [
     // add custom paths
