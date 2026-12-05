@@ -49,11 +49,13 @@ interface GuardConfig {
 
 // ─── Default config ─────────────────────────────────────────────────────────
 
-const DEFAULT_CONFIG: GuardConfig = {
+export const DEFAULT_CONFIG: GuardConfig = {
   sessionAllowlist: true,
   bashRules: [
     // ── Block (no question) ──────────────────────────────────────────
-    { pattern: "rm\\s+(-rf?|--recursive)\\s+/",   level: "block", description: "Recursive delete from root" },
+    // Root, a top-level glob, or a top-level directory only — `rm -rf /tmp/x`
+    // is a normal delete and falls through to the confirm-level rules below.
+    { pattern: "rm\\s+(-rf?|--recursive)\\s+(/|/\\*|/[^\\s/]+)(\\s|$)", level: "block", description: "Recursive delete from root" },
     { pattern: ">\\s*/dev/sd[a-z]",               level: "block", description: "Write to raw disk device" },
     { pattern: "mkfs\\.",                          level: "block", description: "Format filesystem" },
     { pattern: "dd\\s+if=.*of=/dev/",             level: "block", description: "Write to raw disk device" },
@@ -457,7 +459,7 @@ export function isBashSafe(cmd: string): boolean {
 
 // ─── Matching ───────────────────────────────────────────────────────────────
 
-function matchBash(cmd: string, rules: PatternRule[]): PatternRule | null {
+export function matchBash(cmd: string, rules: PatternRule[]): PatternRule | null {
   for (const rule of rules) {
     try {
       if (new RegExp(rule.pattern, "i").test(cmd)) return rule;

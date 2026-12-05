@@ -1,6 +1,14 @@
 // Agent-file protection checks for danger.ts — run: npm test
 import { strict as assert } from "node:assert";
-import { agentFileThreat, isBashSafe, killDecision, rmInsideCwd, stripHeredocs } from "../danger.ts";
+import { DEFAULT_CONFIG, agentFileThreat, isBashSafe, killDecision, matchBash, rmInsideCwd, stripHeredocs } from "../danger.ts";
+
+// ── rm -rf on root vs. a path under it ──
+const rule = (c: string) => matchBash(c, DEFAULT_CONFIG.bashRules)?.level;
+assert.equal(rule("rm -rf /"), "block");
+assert.equal(rule("rm -rf /*"), "block");
+assert.equal(rule("rm -rf /home"), "block"); // top-level dir, no dialog
+assert.equal(rule("rm -rf /tmp/build"), "confirm"); // a normal delete
+assert.equal(rule("rm -rf dist"), "confirm");
 
 const cwd = "/repo";
 const files = new Set(["/repo/src/a.ts", "/repo/newfile.txt", "/repo/my file.ts"]);
